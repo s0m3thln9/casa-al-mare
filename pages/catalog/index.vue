@@ -270,7 +270,7 @@ const breadcrumsItems = computed(() => {
 
       items.push({
         name: category?.name || firstLevelAlias.charAt(0).toUpperCase() + firstLevelAlias.slice(1).replace(/-/g, " "),
-        path: `/catalog?path=${firstLevelAlias}`,
+        path: `/catalog/${firstLevelAlias}`,
       })
     }
 
@@ -289,7 +289,7 @@ const breadcrumsItems = computed(() => {
 
         items.push({
           name: names.join(", "),
-          path: `/catalog?path=${segments[0]}/${segments[1]}`,
+          path: `/catalog/${segments[0]}/${segments[1]}`,
         })
       }
     }
@@ -309,7 +309,7 @@ const breadcrumsItems = computed(() => {
 
         items.push({
           name: names.join(", "),
-          path: `/catalog?path=${segments[0]}/${segments[1]}/${segments[2]}`,
+          path: `/catalog/${segments[0]}/${segments[1]}/${segments[2]}`,
         })
       }
     }
