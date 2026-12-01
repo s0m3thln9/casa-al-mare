@@ -190,6 +190,83 @@ export interface PaymentMethod {
   name: string
 }
 
+export function fetchCdekDelivery(city: CityData, cartCost: number) {
+  const params = new URLSearchParams({
+    fias: city.fias,
+    kladr: city.kladr ?? "",
+    cart_cost: String(cartCost),
+  })
+  return $fetch<CdekResponse>(`https://back.casaalmare.com/api/getCdekByFias?${params.toString()}`)
+}
+
+export function resolveCdekDeliveryTypes(data: CdekResponse): DeliveryType[] {
+  if (data.deliveryList && typeof data.deliveryList === "object") {
+    return Object.entries(data.deliveryList).map(([key, typeData]) => {
+      let term: { min: number; max: number } | undefined
+      if (key === "cdek" && data.courier?.term) {
+        term = data.courier.term
+      } else if (key === "pvz" && data.pvz?.term) {
+        term = data.pvz.term
+      } else if (key === "courierPrim" && data.courierPrim?.term) {
+        term = data.courierPrim.term
+      }
+
+      const isPvz = key === "pvz"
+      const isExpress = key === "express" || (typeData.cost === 0 && key.toLowerCase().includes("express"))
+
+      return {
+        id: key,
+        name: typeData.name,
+        cost: typeData.cost ?? 0,
+        onlyDel: !!typeData.onlyDel,
+        description: typeData.description ?? '',
+        isPvz,
+        isExpress,
+        noAddress: typeData.noAddress === 1,
+        term,
+      } as DeliveryType
+    })
+  }
+
+  const types: DeliveryType[] = []
+  if (data.courier) {
+    types.push({
+      id: "cdek",
+      name: "Курьер СДЭК",
+      cost: data.courier.price ?? 0,
+      onlyDel: false,
+      term: data.courier.term,
+    })
+  }
+  if (data.courierPrim) {
+    types.push({
+      id: "courierPrim",
+      name: "Курьер СДЭК с примеркой",
+      cost: data.courierPrim.price ?? 0,
+      onlyDel: false,
+      term: data.courierPrim.term,
+    })
+  }
+  types.push({
+    id: "express",
+    name: "Экспресс-доставка (Яндекс курьер, индивидуальный расчет)",
+    cost: 0,
+    onlyDel: false,
+    isExpress: true,
+  })
+  if (data.pvz) {
+    types.push({
+      id: "pvz",
+      name: "СДЭК (ПВЗ)",
+      cost: data.pvz.price ?? 0,
+      onlyDel: false,
+      isPvz: true,
+      term: data.pvz.term,
+    })
+  }
+  return types
+}
+
 const DEFAULT_CITY_MOSCOW = {
   label: "Москва",
   name: "Москва",
@@ -319,7 +396,11 @@ export const useOrderStore = defineStore("order", () => {
     } as (...args: Parameters<T>) => ReturnType<T>
   }
 
-  async function getPaymentData(): Promise<PaymentDataResponse | null> {
+  async function getPaymentData(retry?: {
+    orderId: number
+    paymentMethod: string
+    onlyDeliveryAmount: number | null
+  }): Promise<PaymentDataResponse | null> {
     const token = await userStore.loadToken()
     if (!token) {
       console.error("Нет токена для получения данных оплаты")
@@ -327,11 +408,16 @@ export const useOrderStore = defineStore("order", () => {
     }
 
     try {
-      const body: { token: string; onlyDel?: boolean; amount?: number } = { token }
+      const body: { token: string; orderId?: number; paymentMethod?: string; onlyDel?: boolean; amount?: number } = { token }
+      if (retry) {
+        body.orderId = retry.orderId
+        body.paymentMethod = retry.paymentMethod
+      }
 
-      if (isOnlyDeliveryPayment.value) {
+      const onlyDeliveryAmount = retry ? retry.onlyDeliveryAmount : isOnlyDeliveryPayment.value ? finalPrice.value : null
+      if (onlyDeliveryAmount !== null) {
         body.onlyDel = true
-        body.amount = finalPrice.value
+        body.amount = onlyDeliveryAmount
       }
 
       const data = await $fetch<PaymentDataResponse>(
@@ -427,80 +513,12 @@ export const useOrderStore = defineStore("order", () => {
     if (!city.value?.fias) return
 
     try {
-      const params = new URLSearchParams({
-        fias: city.value.fias,
-        kladr: city.value.kladr ?? "",
-        cart_cost: String(totalSum.value),
-      })
-      const data = await $fetch<CdekResponse>(`https://back.casaalmare.com/api/getCdekByFias?${params.toString()}`)
+      const data = await fetchCdekDelivery(city.value, totalSum.value)
 
       if (data) {
         cdekData.value = data
 
-        if (data.deliveryList && typeof data.deliveryList === "object") {
-          deliveryTypes.value = Object.entries(data.deliveryList).map(([key, typeData]) => {
-            let term: { min: number; max: number } | undefined
-            if (key === "cdek" && data.courier?.term) {
-              term = data.courier.term
-            } else if (key === "pvz" && data.pvz?.term) {
-              term = data.pvz.term
-            } else if (key === "courierPrim" && data.courierPrim?.term) {
-              term = data.courierPrim.term
-            }
-
-            const isPvz = key === "pvz"
-            const isExpress = key === "express" || (typeData.cost === 0 && key.toLowerCase().includes("express"))
-
-            return {
-              id: key,
-              name: typeData.name,
-              cost: typeData.cost ?? 0,
-              onlyDel: !!typeData.onlyDel,
-              description: typeData.description ?? '',
-              isPvz,
-              isExpress,
-              noAddress: typeData.noAddress === 1,
-              term,
-            } as DeliveryType
-          })
-        } else {
-          deliveryTypes.value = []
-          if (data.courier) {
-            deliveryTypes.value.push({
-              id: "cdek",
-              name: "Курьер СДЭК",
-              cost: data.courier.price ?? 0,
-              onlyDel: false,
-              term: data.courier.term,
-            })
-          }
-          if (data.courierPrim) {
-            deliveryTypes.value.push({
-              id: "courierPrim",
-              name: "Курьер СДЭК с примеркой",
-              cost: data.courierPrim.price ?? 0,
-              onlyDel: false,
-              term: data.courierPrim.term,
-            })
-          }
-          deliveryTypes.value.push({
-            id: "express",
-            name: "Экспресс-доставка (Яндекс курьер, индивидуальный расчет)",
-            cost: 0,
-            onlyDel: false,
-            isExpress: true,
-          })
-          if (data.pvz) {
-            deliveryTypes.value.push({
-              id: "pvz",
-              name: "СДЭК (ПВЗ)",
-              cost: data.pvz.price ?? 0,
-              onlyDel: false,
-              isPvz: true,
-              term: data.pvz.term,
-            })
-          }
-        }
+        deliveryTypes.value = resolveCdekDeliveryTypes(data)
 
         isMoscow.value = deliveryTypes.value.some(t => t.onlyDel)
 
