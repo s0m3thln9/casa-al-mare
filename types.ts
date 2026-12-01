@@ -116,6 +116,7 @@ export interface CartItem {
 }
 
 export interface PvzData {
+  price?: number
   address: string
   allowed_cod: boolean
   city: string

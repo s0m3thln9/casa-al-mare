@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { fetchCdekDelivery, resolveCdekDeliveryTypes } from "~/stores/order"
+import type { DeliveryType, OrderState } from "~/stores/order"
+
 useHead({
   title: "Оформление заказа - CASA AL MARE",
 })
@@ -22,22 +25,36 @@ const catalogStore = useCatalogStore()
 
 const localIsPaymentSuccessful = ref<boolean | null>(null)
 const localShowErrorPaymentMethod = ref<boolean>(false)
+const localPaymentError = ref("")
 const localIsLoadingPayment = ref<boolean>(false)
 const loadedOrder = ref<OrderState | null>(null)
+const savedCartQuantities = shallowRef(new Map<string, number>())
+const savedSubtotal = ref(0)
+const localSelectedDeliveryType = shallowRef<DeliveryType | null>(null)
+const isLoadingDeliveryQuote = ref(false)
 
 const localCartItems = ref<CartItem[]>([])
-const localDeliveryMethod = ref<string | null>(null)
-const localCity = ref<CityData | null>(null)
-const localCurrentAddress = ref<string | null>(null)
-const localCommentForCourier = ref<string>("")
+const localDeliveryMethod = computed(() => loadedOrder.value?.deliveryMethod ?? null)
 const localPaymentMethod = ref<string | null>(null)
-const localSelectedPvz = ref<PvzData | null>(null)
-const localDeliveryCost = ref<number>(0)
-const localDeliveryTime = ref<string | null>(null)
 const localPointsToUse = ref<number>(0)
 const localSelectedCertificates = ref<string[]>([])
-const localTotalSum = ref<number>(0)
-const localFinalPrice = ref<number>(0)
+const localTotalSum = computed(() =>
+  localCartItems.value.reduce((sum, item) => sum + item.price * item.count, 0),
+)
+const localSubtotalChanged = computed(() => localTotalSum.value !== savedSubtotal.value)
+const localCartEdited = computed(() =>
+  localCartItems.value.length !== savedCartQuantities.value.size ||
+  localCartItems.value.some((item) => item.count !== savedCartQuantities.value.get(item.key)),
+)
+const orderPriceFormatter = new Intl.NumberFormat("ru-RU", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+})
+
+function formatOrderPrice(value: number) {
+  if (Number.isInteger(value)) return orderStore.priceFormatter(value)
+  return orderPriceFormatter.format(value) + " ₽"
+}
 
 const localCartDetailed = computed(() => {
   return localCartItems.value
@@ -87,16 +104,27 @@ const localCartDetailed = computed(() => {
     .filter(Boolean)
 })
 
-const localSelectedDeliveryType = computed(() => {
-  if (!localDeliveryMethod.value) return null
-  return orderStore.deliveryTypes.find(t => t.id === localDeliveryMethod.value) ?? null
-})
-
-const localIsPvzDelivery = computed(() => localSelectedDeliveryType.value?.isPvz === true)
+const localIsPvzDelivery = computed(() => localDeliveryMethod.value === "pvz")
 const localIsCourierDelivery = computed(() =>
-  !!localDeliveryMethod.value && localSelectedDeliveryType.value != null && !localSelectedDeliveryType.value.isPvz
+  localSelectedDeliveryType.value != null && !localIsPvzDelivery.value && !localSelectedDeliveryType.value.noAddress,
 )
 const localIsOnlyDeliveryPayment = computed(() => localSelectedDeliveryType.value?.onlyDel === true)
+const needsNewDeliveryQuote = computed(() =>
+  !!localDeliveryMethod.value && (localSubtotalChanged.value || loadedOrder.value?.deliveryCost == null),
+)
+const localDeliveryQuoteMissing = computed(() =>
+  !!localDeliveryMethod.value && !localSelectedDeliveryType.value,
+)
+const localDeliveryCost = computed(() => {
+  if (!needsNewDeliveryQuote.value) return loadedOrder.value?.deliveryCost ?? 0
+  if (localGoodsSum.value > 0 && localTotalSum.value >= 20000) return 0
+
+  const savedPvzPrice = loadedOrder.value?.pvz?.price
+  if (!localSubtotalChanged.value && localIsPvzDelivery.value && typeof savedPvzPrice === "number") {
+    return savedPvzPrice
+  }
+  return localSelectedDeliveryType.value?.cost ?? 0
+})
 
 function localDecrementQuantity(key: string) {
   const item = localCartItems.value.find((i) => i.key === key)
@@ -156,66 +184,45 @@ const localTotalOldSum = computed(() => {
   }, 0)
 })
 
-function updateLocalDeliveryDetails() {
-  const type = localSelectedDeliveryType.value
+const localFinalPrice = computed(() => {
+  if (localIsOnlyDeliveryPayment.value) return Math.max(localDeliveryCost.value, 0.01)
 
-  if (type) {
-    if (type.term && type.term.min !== undefined && type.term.max !== undefined) {
-      localDeliveryTime.value = `${type.term.min}-${type.term.max}`
-    } else {
-      localDeliveryTime.value = null
-    }
-    localDeliveryCost.value = type.cost || 0
-
-    if (type.isPvz && localSelectedPvz.value && typeof localSelectedPvz.value.price === "number") {
-      localDeliveryCost.value = localSelectedPvz.value.price
-    }
-
-    if (localGoodsSum.value > 0 && localGoodsSum.value >= 20000) {
-      localDeliveryCost.value = 0
-    }
-  } else {
-    localDeliveryTime.value = null
-    localDeliveryCost.value = 0
-  }
-
-  if (localIsOnlyDeliveryPayment.value) {
-    localFinalPrice.value = Math.max(localDeliveryCost.value, 0.01)
-    return
-  }
-
-  let certDiscount = 0
-  if (authStore.isAuth && userStore.user?.certificates) {
-    certDiscount = localSelectedCertificates.value.reduce((sum, code) => {
-      const cert = userStore.user.certificates.find((c) => c.code === code)
-      return cert ? sum + (cert.value_now || 0) : sum
+  let price = Math.max(localGoodsSum.value - Math.max(localPointsToUse.value, 0), 0)
+  const certificates = userStore.user?.certificates
+  if (authStore.isAuth && certificates) {
+    const certDiscount = localSelectedCertificates.value.reduce((sum, code) => {
+      const cert = certificates.find((candidate) => candidate.code === code)
+      return sum + (cert?.value_now ?? 0)
     }, 0)
+    price -= Math.min(certDiscount, price)
   }
 
-  let price = localGoodsSum.value
-  if (localPointsToUse.value > 0) {
-    price -= Math.min(localPointsToUse.value, price)
+  const total = price + localDeliveryCost.value + localCertsInCartSum.value
+  return Math.max(Math.round(total * 100) / 100, 0.01)
+})
+
+watch([loadedOrder, localTotalSum], async ([order, subtotal], _, onCleanup) => {
+  localSelectedDeliveryType.value = null
+  isLoadingDeliveryQuote.value = false
+  if (!order?.city?.fias || !order.deliveryMethod) return
+
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  isLoadingDeliveryQuote.value = true
+  try {
+    const data = await fetchCdekDelivery(order.city, subtotal)
+    if (!cancelled) {
+      const types = resolveCdekDeliveryTypes(data)
+      localSelectedDeliveryType.value = types.find((type) => type.id === order.deliveryMethod) ?? null
+    }
+  } catch (error) {
+    if (!cancelled) console.error("Ошибка загрузки тарифа доставки:", error)
+  } finally {
+    if (!cancelled) isLoadingDeliveryQuote.value = false
   }
-  price -= Math.min(certDiscount, price)
-  localFinalPrice.value = Math.max(price + localDeliveryCost.value + localCertsInCartSum.value, 0.01)
-}
+})
 
-watch(
-  [localCartItems, localPointsToUse, localSelectedCertificates, localGoodsSum],
-  () => {
-    localTotalSum.value = localCartItems.value.reduce((sum, item) => sum + item.price * item.count, 0)
-    updateLocalDeliveryDetails()
-  },
-  { deep: true, immediate: true },
-)
-
-watch(
-  () => orderStore.deliveryTypes,
-  () => updateLocalDeliveryDetails(),
-  { deep: true },
-)
-
-function normalizeAddress(address: string | string[] | null): string {
+function normalizeAddress(address: OrderState["currentAddress"]): string {
   if (!address) return ""
   if (Array.isArray(address)) {
     return address.filter(Boolean).join(", ")
@@ -262,24 +269,14 @@ onMounted(async () => {
         cartData = data.order.cart
       }
 
-      if (cartData) {
-        localCartItems.value = orderStore.parseCart(cartData)
-      }
-
       if (data.order) {
+        localCartItems.value = cartData ? orderStore.parseCart(cartData) : []
+        savedCartQuantities.value = new Map(localCartItems.value.map((item) => [item.key, item.count]))
+        savedSubtotal.value = localTotalSum.value
         loadedOrder.value = data.order
-        localDeliveryMethod.value = data.order.deliveryMethod || null
-        localCity.value = data.order.city || null
-        localCurrentAddress.value = normalizeAddress(data.order.currentAddress)
-        localCommentForCourier.value = data.order.commentForCourier || ""
         localPaymentMethod.value = data.order.paymentMethod || null
-        localSelectedPvz.value = data.order.pvz || null
-        localDeliveryCost.value = data.order.deliveryCost || 0
-        localDeliveryTime.value = data.order.deliveryTime || null
         localPointsToUse.value = data.order.points || 0
         localSelectedCertificates.value = data.order.certificates || []
-
-        updateLocalDeliveryDetails()
       } else {
         localIsPaymentSuccessful.value = false
         orderStore.resetOrder()
@@ -298,35 +295,23 @@ onMounted(async () => {
 })
 
 watch(
-  () => localPaymentMethod.value,
-  (newVal) => {
-    if (newVal) {
-      localShowErrorPaymentMethod.value = false
-    }
+  [localPaymentMethod, localCartItems],
+  ([newMethod]) => {
+    localPaymentError.value = ""
+    if (newMethod) localShowErrorPaymentMethod.value = false
   },
+  { deep: true },
 )
 
-function restoreToStoreForPayment() {
-  orderStore.cartItems = [...localCartItems.value]
-  orderStore.deliveryMethod = localDeliveryMethod.value
-  orderStore.city = localCity.value
-  orderStore.currentAddress = localCurrentAddress.value
-  orderStore.commentForCourier = localCommentForCourier.value
-  orderStore.paymentMethod = localPaymentMethod.value
-  orderStore.selectedPvz = localSelectedPvz.value
-  orderStore.deliveryCost = localDeliveryCost.value
-  orderStore.deliveryTime = localDeliveryTime.value
-  orderStore.pointsToUse = localPointsToUse.value
-  orderStore.selectedCertificates = [...localSelectedCertificates.value]
-  orderStore.orderId = orderId
-}
-
 async function handleRetryPay(): Promise<void> {
-  if (localIsLoadingPayment.value) return
+  if (localIsLoadingPayment.value || isLoadingDeliveryQuote.value || localDeliveryQuoteMissing.value) return
 
   if (localCartItems.value.length === 0) return
 
-  if (localIsPaymentSuccessful.value !== false) return
+  const order = loadedOrder.value
+  if (localIsPaymentSuccessful.value !== false || !order) return
+
+  localPaymentError.value = ""
 
   if (!authStore.isAuth) {
     if (orderStore.isGuestAuthStep) {
@@ -341,7 +326,7 @@ async function handleRetryPay(): Promise<void> {
     }
   }
 
-  if (!localCity.value) {
+  if (!order.city) {
     orderStore.showErrorDeliveryMethod = true
     return
   }
@@ -352,11 +337,12 @@ async function handleRetryPay(): Promise<void> {
   }
 
   if (localIsCourierDelivery.value) {
-    if (!localCurrentAddress.value) {
+    const address = normalizeAddress(order.currentAddress)
+    if (!address) {
       orderStore.showErrorDeliveryMethod = true
       return
     }
-    if (localCurrentAddress.value === "Новый адрес") {
+    if (address === "Новый адрес") {
       orderStore.showErrorDeliveryMethod = true
       orderStore.errorDeliveryMethod = "Выберите адрес доставки"
       return
@@ -364,7 +350,7 @@ async function handleRetryPay(): Promise<void> {
   }
 
   if (localIsPvzDelivery.value) {
-    if (!localSelectedPvz.value) {
+    if (!order.pvz) {
       orderStore.showErrorDeliveryMethod = true
       orderStore.errorDeliveryMethod = "Выберите пункт выдачи СДЭК"
       return
@@ -380,27 +366,44 @@ async function handleRetryPay(): Promise<void> {
   orderStore.isLoadingPayment = true
 
   try {
-    restoreToStoreForPayment()
-
-    const paymentData = await orderStore.getPaymentData()
+    const paymentData = await orderStore.getPaymentData({
+      orderId,
+      paymentMethod: localPaymentMethod.value,
+      onlyDeliveryAmount: localIsOnlyDeliveryPayment.value ? localFinalPrice.value : null,
+    })
     if (!paymentData || !paymentData.success) {
-      console.error("Ошибка получения данных для оплаты")
+      localPaymentError.value = "Не удалось получить данные для оплаты. Повторите попытку."
       localIsLoadingPayment.value = false
       orderStore.isLoadingPayment = false
-      orderStore.resetOrder()
       return
     }
 
-    if (import.meta.client && orderStore.orderId) {
+    const payData = paymentData.data
+    const serverAmount = payData?.amount
+    const requiresServerAmount = paymentData.type === "widget" || localCartEdited.value
+    if (
+      (requiresServerAmount && typeof serverAmount !== "number") ||
+      (typeof serverAmount === "number" &&
+        (serverAmount <= 0 || Math.round(serverAmount * 100) !== Math.round(localFinalPrice.value * 100)))
+    ) {
+      localPaymentError.value = localCartEdited.value
+        ? "Сервер не подтвердил сумму изменённого заказа. Проверьте заказ в корзине."
+        : "Сумма платежа отличается от итога заказа. Обновите страницу и повторите попытку."
+      localIsLoadingPayment.value = false
+      orderStore.isLoadingPayment = false
+      return
+    }
+
+    if (import.meta.client) {
       window.dataLayer = window.dataLayer || []
       dataLayer.push({
         event: "purchase",
         ecommerce: {
-          transaction_id: orderStore.orderId.toString(),
-          value: orderStore.finalPrice.toString(),
-          shipping: orderStore.deliveryCost.toString(),
+          transaction_id: orderId.toString(),
+          value: String(serverAmount ?? localFinalPrice.value),
+          shipping: localDeliveryCost.value.toString(),
           currency: "RUB",
-          items: orderStore.cartItems.map((item) => ({
+          items: localCartItems.value.map((item) => ({
             item_name: item.name || "Название товара",
             item_id: item.id.toString(),
             price: item.price,
@@ -412,12 +415,11 @@ async function handleRetryPay(): Promise<void> {
       })
     }
 
-    if (paymentData.type === "widget") {
+    if (paymentData.type === "widget" && payData) {
       if (orderStore.isWidgetOpen) {
         console.warn("Виджет уже открыт, игнорируем повторный вызов")
         localIsLoadingPayment.value = false
         orderStore.isLoadingPayment = false
-        orderStore.resetOrder()
         return
       }
 
@@ -434,19 +436,14 @@ async function handleRetryPay(): Promise<void> {
       }
 
       const widget = new window.cp.CloudPayments()
-      const payData = localIsOnlyDeliveryPayment.value
-        ? { ...paymentData.data, amount: localFinalPrice.value }
-        : paymentData.data
       widget.pay("charge", payData, {
         onSuccess: () => {
           localIsPaymentSuccessful.value = true
-          orderStore.resetOrder()
         },
         onFail: () => {
           localIsLoadingPayment.value = false
           orderStore.isLoadingPayment = false
           orderStore.isWidgetOpen = false
-          orderStore.resetOrder()
         },
         onComplete: async (paymentResult) => {
           localIsLoadingPayment.value = false
@@ -457,7 +454,6 @@ async function handleRetryPay(): Promise<void> {
             await navigateTo(paymentData.link)
           } else {
             localIsPaymentSuccessful.value = false
-            orderStore.resetOrder()
           }
         },
       })
@@ -465,14 +461,12 @@ async function handleRetryPay(): Promise<void> {
       await navigateTo(paymentData.link, { external: paymentData.external })
       localIsLoadingPayment.value = false
       orderStore.isLoadingPayment = false
-      orderStore.resetOrder()
     }
   } catch (error) {
     console.error("Ошибка при оплате:", error)
     localIsLoadingPayment.value = false
     orderStore.isLoadingPayment = false
     orderStore.isWidgetOpen = false
-    orderStore.resetOrder()
   }
 }
 </script>
@@ -580,17 +574,6 @@ async function handleRetryPay(): Promise<void> {
           >
             <p class="font-light text-sm text-[#414141]">Товары успешно заказаны и отправлены.</p>
           </div>
-          <div class="flex items-center justify-between mt-8 sm:pt-4 sm:border-t sm:border-[#F9F6EC]">
-            <span>Стоимость товаров:</span>
-            <span class="flex items-center gap-2">
-              {{ orderStore.priceFormatter(localFinalPrice) }}
-              <span
-                v-if="localFinalPrice < localTotalOldSum"
-                class="font-extralight line-through"
-              >{{ orderStore.priceFormatter(localTotalOldSum) }}</span
-              >
-            </span>
-          </div>
         </div>
         <div v-else>
           <div
@@ -691,40 +674,50 @@ async function handleRetryPay(): Promise<void> {
             <p class="font-light text-sm text-[#414141]">Корзина пуста. Перейдите к оформлению нового заказа.</p>
           </div>
 
-          <div class="flex flex-col gap-1 text-sm font-light mt-8 sm:pt-4 sm:border-t sm:border-[#F9F6EC]">
-            <div class="flex items-center justify-between">
-              <span>Стоимость товаров:</span>
-              <span class="flex items-center gap-2">
-                {{ orderStore.priceFormatter(localTotalSum) }}
-                <span
-                  v-if="localTotalOldSum > localTotalSum"
-                  class="font-extralight line-through"
-                >{{ orderStore.priceFormatter(localTotalOldSum) }}</span>
-              </span>
-            </div>
-            <div class="flex items-center justify-between">
-              <span>
-                Окончательная стоимость:
-                <span
-                  v-if="localIsOnlyDeliveryPayment && localDeliveryCost > 0"
-                  class="text-xs text-[#8C8785] ml-1"
-                >(Оплата только доставки)</span>
-              </span>
-              <span class="flex items-center gap-2">
-                <template v-if="localIsOnlyDeliveryPayment && localDeliveryCost === 0">
-                  После примерки
-                </template>
-                <template v-else>
-                  {{ orderStore.priceFormatter(localFinalPrice) }}
-                </template>
-                <span
-                  v-if="!localIsOnlyDeliveryPayment && localTotalSum + localDeliveryCost > localFinalPrice"
-                  class="font-extralight line-through"
-                >{{ orderStore.priceFormatter(localTotalSum + localDeliveryCost) }}</span>
-              </span>
-            </div>
-          </div>
+        </div>
 
+        <div
+          v-if="loadedOrder && localCartItems.length > 0"
+          class="flex flex-col gap-2 text-sm font-light mt-8 sm:pt-4 sm:border-t sm:border-[#F9F6EC]"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span>Стоимость товаров:</span>
+            <span class="flex items-center gap-2">
+              {{ formatOrderPrice(localTotalSum) }}
+              <span
+                v-if="localTotalOldSum > localTotalSum"
+                class="font-extralight line-through"
+              >{{ formatOrderPrice(localTotalOldSum) }}</span>
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span>Доставка:</span>
+            <span v-if="needsNewDeliveryQuote && isLoadingDeliveryQuote">Рассчитываем…</span>
+            <span v-else-if="needsNewDeliveryQuote && localDeliveryQuoteMissing">Тариф недоступен</span>
+            <span v-else>{{ formatOrderPrice(localDeliveryCost) }}</span>
+          </div>
+          <div
+            v-if="!needsNewDeliveryQuote || (!isLoadingDeliveryQuote && !localDeliveryQuoteMissing)"
+            class="flex items-center justify-between gap-2 font-normal"
+          >
+            <span>
+              Итого:
+              <span v-if="localIsOnlyDeliveryPayment && localDeliveryCost > 0" class="text-xs text-[#8C8785] ml-1">
+                (Оплата только доставки)
+              </span>
+            </span>
+            <span class="flex items-center gap-2">
+              <template v-if="localIsOnlyDeliveryPayment && localDeliveryCost === 0">После примерки</template>
+              <template v-else>{{ formatOrderPrice(localFinalPrice) }}</template>
+              <span
+                v-if="!localIsOnlyDeliveryPayment && localTotalSum + localDeliveryCost > localFinalPrice"
+                class="font-extralight line-through"
+              >{{ formatOrderPrice(localTotalSum + localDeliveryCost) }}</span>
+            </span>
+          </div>
+        </div>
+
+        <template v-if="!localIsPaymentSuccessful">
           <AppTooltip
             text="Выберите способ оплаты"
             type="error"
@@ -741,6 +734,7 @@ async function handleRetryPay(): Promise<void> {
                   size="S"
                   :label="method.name"
                   :value="method.id"
+                  :disabled="localIsLoadingPayment"
                 />
               </div>
             </div>
@@ -748,10 +742,16 @@ async function handleRetryPay(): Promise<void> {
           <AppButton
             class="w-full mt-8"
             :content="retryButtonLabel"
-            :disabled="localIsLoadingPayment || localCartItems.length === 0"
+            :disabled="localIsLoadingPayment || localCartItems.length === 0 || isLoadingDeliveryQuote || localDeliveryQuoteMissing"
             @click="handleRetryPay"
           />
-        </div>
+          <p v-if="localPaymentError" role="alert" class="mt-2 text-sm text-[#A13D32]">{{ localPaymentError }}</p>
+          <p
+            v-else-if="loadedOrder && localDeliveryQuoteMissing && !isLoadingDeliveryQuote"
+            role="status"
+            class="mt-2 text-sm text-[#A13D32]"
+          >Не удалось проверить тариф доставки. Обновите страницу.</p>
+        </template>
       </div>
     </div>
   </main>
